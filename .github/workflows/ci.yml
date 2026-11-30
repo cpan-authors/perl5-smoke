@@ -29,16 +29,17 @@ jobs:
 
       - uses: actions/checkout@v6
 
+      # cpm auto-detects cpanfile.snapshot and tries to load it via
+      # Carton::Snapshot, which isn't installed yet in the CI container.
+      # Remove it so cpm resolves from metacpan. Prod image pins deps
+      # via cpm in Dockerfile.base; CI only needs latest compatible.
+      - name: remove cpanfile.snapshot (avoid Carton::Snapshot dep)
+        run: rm -f cpanfile.snapshot
+
       - name: install CPAN deps from cpanfile (+ develop)
         uses: perl-actions/install-with-cpm@v2
         with:
           cpanfile: cpanfile
-          # Skip the snapshot resolver: install-with-cpm@v2 reaches into
-          # Carton::Snapshot to validate the file, and Carton isn't on
-          # the host perl tree yet at this point. The prod image still
-          # gets snapshot-pinned deps via cpm in Dockerfile.base; tests
-          # are happy with the latest compatible versions from metacpan.
-          snapshot: false
           tests: false
           # ubuntu-latest has 4 vCPUs; 1.5x oversubscription keeps all
           # cores busy while individual workers are waiting on the
