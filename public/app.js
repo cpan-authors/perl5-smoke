@@ -288,12 +288,21 @@
     });
   }
 
+  function reapplyActiveSort(root) {
+    (root || document).querySelectorAll('table.data-table').forEach(function (table) {
+      var active = table.querySelector('thead th[data-sort-dir]');
+      if (!active) return;
+      sortRows(table, active.getAttribute('data-sort-key'), active.getAttribute('data-sort-dir'));
+    });
+  }
+
   function setupHtmxHooks() {
     document.body.addEventListener('htmx:afterSettle', function (e) {
       localiseDates(e.detail.elt);
       setupTabs(e.detail.elt);
       setupClickableRows(e.detail.elt);
       setupColumnSort(e.detail.elt);
+      reapplyActiveSort();
     });
     document.body.addEventListener('htmx:afterSwap', function (e) {
       var target = e.detail.target;
