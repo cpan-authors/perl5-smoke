@@ -105,4 +105,35 @@ is $page1->{report_count}, 3, 'total count unaffected by pagination';
 my $page2 = $h->app->reports->latest({ reports_per_page => 2, page => 2 });
 is scalar @{ $page2->{reports} }, 1, 'page 2 has remaining 1 report';
 
+# Beyond-last-page: report_count still correct even when no rows returned
+my $beyond = $h->app->reports->latest({ reports_per_page => 2, page => 100 });
+is scalar @{ $beyond->{reports} }, 0, 'beyond-last-page returns no rows';
+is $beyond->{report_count}, 3, 'beyond-last-page still reports correct total';
+
+# reports_per_page key (not rpp) in return hash
+ok exists $data->{reports_per_page}, 'return hash uses reports_per_page key';
+ok !exists $data->{rpp}, 'return hash does not use legacy rpp key';
+
+# Deduplication: same hostname+plevel+smoke_date should produce one row
+insert_report(
+    hostname    => 'delta',
+    plevel      => '5.041009zzz000',
+    smoke_date  => '2024-08-01T10:00:00Z',
+    report_hash => 'ddd111',
+    git_id      => 'ddd1',
+);
+insert_report(
+    hostname    => 'delta',
+    plevel      => '5.041009zzz000',
+    smoke_date  => '2024-08-01T10:00:00Z',
+    report_hash => 'ddd222',
+    git_id      => 'ddd2',
+);
+
+my $dedup = $h->app->reports->latest;
+my @deltas = grep { $_->{hostname} eq 'delta' } @{ $dedup->{reports} };
+is scalar @deltas, 1, 'duplicate hostname+plevel+smoke_date produces one row';
+is $deltas[0]{report_hash}, 'ddd222',
+    'later id wins when smoke_date ties';
+
 done_testing;
