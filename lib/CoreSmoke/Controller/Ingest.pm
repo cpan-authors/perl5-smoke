@@ -23,7 +23,10 @@ sub post_report ($c) {
 
     my $token_string = _extract_bearer_token($c);
     my $result = $c->app->ingest->post_report($data, api_token => $token_string);
-    return $c->render(status => 409, json => $result) if $result->{error};
+    if ($result->{error}) {
+        my $status = $result->{duplicate} ? 409 : 400;
+        return $c->render(status => $status, json => $result);
+    }
     return $c->render(json => $result);
 }
 
@@ -34,7 +37,10 @@ sub _extract_report_data ($c) {
         my $raw = $c->req->param('json')
             // return (undef, 'Missing json param.', 422);
         my $data = eval { decode_json($raw) };
-        return (undef, "Bad JSON in 'json' param: $@", 400) if $@;
+        if ($@) {
+            (my $detail = "$@") =~ s/ at \S+ line \d+\.?\s*$//;
+            return (undef, "Bad JSON in 'json' param: $detail", 400);
+        }
         return ($data, undef, undef);
     }
 
