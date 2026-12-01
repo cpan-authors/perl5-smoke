@@ -73,16 +73,38 @@ sub latest ($self, $params = {}) {
                  FROM report
                 GROUP BY hostname
                ) g USING (hostname, plevel)
-         WHERE r.smoke_date = (
-               SELECT MAX(smoke_date) FROM report
+         WHERE r.id = (
+               SELECT id FROM report
                 WHERE hostname = r.hostname AND plevel = r.plevel
+                ORDER BY smoke_date DESC, id DESC
+                LIMIT 1
                )$extra_where
          ORDER BY r.plevel DESC, r.smoke_date DESC
          LIMIT ? OFFSET ?
         SQL
 
-    my $total = @$rows ? delete $rows->[0]{_total_count} : 0;
-    delete $_->{_total_count} for @$rows;
+    my $total;
+    if (@$rows) {
+        $total = delete $rows->[0]{_total_count};
+        delete $_->{_total_count} for @$rows;
+    }
+    else {
+        $total = $db->query(<<~"SQL", @extra_bind)->hash->{n} // 0;
+            SELECT COUNT(*) AS n
+              FROM report r
+             INNER JOIN (
+                   SELECT hostname, MAX(plevel) AS plevel
+                     FROM report
+                    GROUP BY hostname
+                   ) g USING (hostname, plevel)
+             WHERE r.id = (
+                   SELECT id FROM report
+                    WHERE hostname = r.hostname AND plevel = r.plevel
+                    ORDER BY smoke_date DESC, id DESC
+                    LIMIT 1
+                   )$extra_where
+            SQL
+    }
 
     my $latest_plevel = $db->query("SELECT MAX(plevel) AS p FROM report")->hash->{p};
 
@@ -90,7 +112,7 @@ sub latest ($self, $params = {}) {
         reports          => $rows,
         report_count     => $total,
         latest_plevel    => $latest_plevel  // '',
-        rpp              => $rpp,
+        reports_per_page => $rpp,
         page             => $page,
     };
 }
