@@ -40,6 +40,11 @@ sub post_report ($self, $raw, %opts) {
 
     my ($data, $files) = $self->_normalize($raw);
 
+    # Validate required fields before any side effects.
+    if (my $missing = $self->_missing_required_fields($data)) {
+        return { error => "Missing required field: $missing" };
+    }
+
     # Compute plevel + report_hash.
     $data->{plevel}      = CoreSmoke::Model::Plevel::from_git_describe(
         $data->{git_describe} // '',
@@ -50,13 +55,16 @@ sub post_report ($self, $raw, %opts) {
     # Write on-disk content first (decision #33: best-effort, files first).
     $self->{report_files}->write($data->{report_hash}, $files) if %$files;
 
-    # Validate API token if provided.
+    # Validate API token if provided.  Usage is recorded AFTER the
+    # transaction commits so duplicate-report rejections don't inflate
+    # the counter.
     my $api_token_string = $opts{api_token};
+    my $validated_token_id;
     if (defined $api_token_string && $self->{auth}) {
         my $token_row = $self->{auth}->validate_token($api_token_string);
         if ($token_row) {
             $data->{api_token_id} = $token_row->{id};
-            $self->{auth}->record_token_use($token_row->{id});
+            $validated_token_id   = $token_row->{id};
         }
     }
 
@@ -66,26 +74,50 @@ sub post_report ($self, $raw, %opts) {
 
     my $configs_in = $raw->{configs} // [];
 
-    my $tx = $self->{sqlite}->db->begin;
+    # Single db handle for all inserts — guarantees the transaction
+    # spans the same connection (avoids silent auto-commit on a second
+    # handle).
+    my $db = $self->{sqlite}->db;
+    my $tx = $db->begin;
     my $rid = eval {
-        my $id = $self->_insert_report($data);
+        my $id = $self->_insert_report($db, $data);
         for my $cfg (@$configs_in) {
-            my $cid = $self->_insert_config($id, $cfg);
+            my $cid = $self->_insert_config($db, $id, $cfg);
             for my $res (@{ $cfg->{results} // [] }) {
-                my $resid = $self->_insert_result($cid, $res);
-                $self->_insert_failures($resid, $res->{failures} // []);
+                my $resid = $self->_insert_result($db, $cid, $res);
+                $self->_insert_failures($db, $resid, $res->{failures} // []);
             }
         }
         $id;
     };
     if (my $e = $@) {
         if ("$e" =~ /UNIQUE constraint failed/i) {
-            return { error => 'Report already posted.', db_error => "$e" };
+            return { error => 'Report already posted.', duplicate => 1 };
         }
         die $e;
     }
     $tx->commit;
+
+    $self->{auth}->record_token_use($validated_token_id)
+        if $validated_token_id && $self->{auth};
+
     return { id => $rid };
+}
+
+# ----------------------------------------------------------------------
+# Validation
+# ----------------------------------------------------------------------
+
+my @REQUIRED_FIELDS = qw(
+    smoke_date perl_id git_id git_describe hostname
+    architecture osname osversion summary
+);
+
+sub _missing_required_fields ($self, $data) {
+    for my $f (@REQUIRED_FIELDS) {
+        return $f unless defined $data->{$f} && length $data->{$f};
+    }
+    return;
 }
 
 # ----------------------------------------------------------------------
@@ -176,27 +208,19 @@ sub _upsert_smoke_config ($self, $config) {
 # Inserts
 # ----------------------------------------------------------------------
 
-sub _insert_report ($self, $data) {
+sub _insert_report ($self, $db, $data) {
     my @cols = grep { exists $data->{$_} && defined $data->{$_} } @REPORT_COLS;
-    # NOT NULL columns must always be present (ensure with sane defaults).
-    for my $must_have (qw(smoke_date perl_id git_id git_describe hostname architecture osname osversion summary plevel report_hash)) {
-        unless (grep { $_ eq $must_have } @cols) {
-            die "report.$must_have is required";
-        }
-    }
     my $placeholders = join ',', ('?') x @cols;
     my $colnames     = join ',', @cols;
     my @vals         = @{$data}{@cols};
 
-    my $db = $self->{sqlite}->db;
     $db->query(
         "INSERT INTO report ($colnames) VALUES ($placeholders)", @vals,
     );
     return $db->dbh->last_insert_id(undef, undef, 'report', undef);
 }
 
-sub _insert_config ($self, $report_id, $cfg) {
-    my $db = $self->{sqlite}->db;
+sub _insert_config ($self, $db, $report_id, $cfg) {
     $db->query(<<~'SQL',
         INSERT INTO config (report_id, arguments, debugging, started, duration, cc, ccversion)
         VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -212,8 +236,7 @@ sub _insert_config ($self, $report_id, $cfg) {
     return $db->dbh->last_insert_id(undef, undef, 'config', undef);
 }
 
-sub _insert_result ($self, $config_id, $res) {
-    my $db = $self->{sqlite}->db;
+sub _insert_result ($self, $db, $config_id, $res) {
     $db->query(<<~'SQL',
         INSERT INTO result (config_id, io_env, locale, summary, statistics, stat_cpu_time, stat_tests)
         VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -229,8 +252,7 @@ sub _insert_result ($self, $config_id, $res) {
     return $db->dbh->last_insert_id(undef, undef, 'result', undef);
 }
 
-sub _insert_failures ($self, $result_id, $failures) {
-    my $db = $self->{sqlite}->db;
+sub _insert_failures ($self, $db, $result_id, $failures) {
     for my $f (@$failures) {
         next unless ref $f eq 'HASH';
         my $extra = $f->{extra};
